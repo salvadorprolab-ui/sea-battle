@@ -1,0 +1,31 @@
+__pycache__/
+.venv/
+
+node_modules/
+.wrangler/
+.dist/
+.dev.vars*
+.env*
+
+# Generated files and local development
+dist/
+build/
+.cache/
+.pytest_cache/
+coverage/
+*.log
+*.tmp
+*.temp
+*.swp
+*.bak
+*.py[cod]
+.DS_Store
+Thumbs.db
+
+# Credentials and local configuration
+*.key
+*.pem
+*.p12
+*.pfx
+.npmrc
+.wrangler.toml

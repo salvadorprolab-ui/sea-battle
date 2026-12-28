@@ -1,0 +1,29 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "sea-battle",
+  "main": "cloudflare/worker.js",
+  "compatibility_date": "2026-02-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./.dist",
+    "run_worker_first": ["/ws"],
+    "not_found_handling": "none",
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "BattleRoom" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BattleRoom"] }],
+  "ratelimits": [
+    {
+      "name": "CONNECTIONS",
+      "namespace_id": "731149",
+      "simple": { "limit": 60, "period": 60 },
+    },
+    {
+      "name": "GUESSES",
+      "namespace_id": "731150",
+      "simple": { "limit": 18, "period": 60 },
+    },
+  ],
+  "observability": { "enabled": false },
+}
