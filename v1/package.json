@@ -1,0 +1,14 @@
+{
+  "name": "sea-battle",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "assets": "node cloudflare/assets.js",
+    "dev": "npm run assets && wrangler dev",
+    "check": "npm run assets && wrangler deploy --dry-run",
+    "deploy": "npm run assets && wrangler deploy",
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {"wrangler": "4.177.0"}
+}
