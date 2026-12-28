@@ -812,7 +812,25 @@
       align-items: center;
       gap: 7px;
     }
+    #btnChatMic {
+      touch-action: none;
+      -webkit-touch-callout: none;
+      user-select: none;
+      width: 58px;
+      font-weight: 900;
+      font-size: 14px;
+    }
+    .radio-panel, .radio-panel label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+      font-size: 11px;
+      color: #bae6fd;
+    }
+    #radioNoise { width: 66px; accent-color: #38bdf8; }
     .chat-input {
+      min-width: 0;
       flex: 1;
       height: 44px;
       padding: 0 13px;
@@ -1047,7 +1065,7 @@
       </div>
 
       <div class="chat-messages" id="chatMessages">
-        <div class="chat-empty">Напиши сопернику или нажми 🎙️, чтобы отправить голосовое прямо в бой.</div>
+        <div class="chat-empty">Напиши сопернику или удерживай PTT до 10 секунд. Отпусти для отправки.</div>
       </div>
 
       <div class="quick-chips">
@@ -1057,9 +1075,13 @@
         <button class="quick-chip" data-text="Красивый выстрел 👏">Красиво 👏</button>
       </div>
 
+      <div class="radio-panel">
+        <span id="radioStatus">Удерживай PTT · ← отмена</span>
+        <label>Шум <input id="radioNoise" type="range" min="0" max="100" value="55"></label>
+      </div>
       <div class="chat-input-row">
         <input class="chat-input" id="chatInput" type="text" placeholder="Сообщение сопернику…" maxlength="160" />
-        <button class="chat-icon-btn" id="btnChatMic" title="Записать голосовое">🎙️</button>
+        <button class="chat-icon-btn" id="btnChatMic" title="Удерживай для передачи" aria-pressed="false">PTT</button>
         <button class="chat-icon-btn send" id="btnChatSend" title="Отправить">➤</button>
       </div>
     </div>
@@ -1170,7 +1192,12 @@
     function ensureAudio() {
       if (!audioCtx) {
         const AC = window.AudioContext || window.webkitAudioContext;
-        if (AC) audioCtx = new AC();
+        if (AC) {
+          audioCtx = new AC();
+          audioCtx.addEventListener('statechange', () => {
+            if (audioCtx.state === 'running') pumpRadio();
+          });
+        }
       }
       if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
     }
@@ -1634,6 +1661,7 @@
     });
 
     function switchScreen(screen) {
+      closeChatDrawer();
       document.getElementById('modeMenuScreen').classList.toggle('hidden', screen !== 'menu');
       document.getElementById('onlineLobbyScreen').classList.toggle('hidden', screen !== 'lobby');
       document.getElementById('gameScreen').classList.toggle('hidden', screen !== 'game');
@@ -1642,6 +1670,7 @@
     }
 
     function disconnectOnline() {
+      closeChatDrawer();
       if (joinRetryTimer) { clearInterval(joinRetryTimer); joinRetryTimer = null; }
       if (mqttClient) {
         try { mqttClient.end(true); } catch (e) {}
@@ -1679,7 +1708,14 @@
         reconnectPeriod: 2000
       });
 
+      const client = mqttClient;
+      for (const event of ['offline', 'close', 'error']) {
+        client.on(event, () => {
+          if (mqttClient === client) resetRadio();
+        });
+      }
       mqttClient.on('connect', () => {
+        if (client !== mqttClient) return;
         mqttClient.subscribe(onlineTopic, (err) => {
           if (err) {
             document.getElementById('lobbyStatusText').textContent = 'Ошибка подписки на каюту. Попробуй ещё раз.';
@@ -1702,6 +1738,7 @@
       });
 
       mqttClient.on('message', (topic, message) => {
+        if (client !== mqttClient || topic !== onlineTopic || message.length > 300000) return;
         let msg;
         try { msg = JSON.parse(message.toString()); } catch (e) { return; }
         if (!msg || msg.from === myClientId) return;
@@ -1734,10 +1771,10 @@
         document.getElementById('endModal').classList.remove('open');
         startOnlineSetup();
         showTaunt('РЕВАНШ', 'Соперник вызвал на реванш! Расставляй флот заново.', 'hit');
-      } else if (msg.type === 'CHAT_TEXT' && msg.text) {
+      } else if (msg.type === 'CHAT_TEXT' && typeof msg.text === 'string' && msg.text.length <= 160 && msg.text.trim()) {
         onIncomingChatText(msg.text);
-      } else if (msg.type === 'CHAT_VOICE' && msg.data) {
-        onIncomingChatVoice(msg.data, msg.mime || 'audio/webm', msg.dur || 2);
+      } else if (msg.type === 'CHAT_VOICE') {
+        onIncomingChatVoice(msg.data, msg.mime, msg.dur);
       }
     }
 
@@ -1753,19 +1790,11 @@
     }
 
     // =========================================================================
-    // 8. РАЦИЯ: ЧАТ + ГОЛОСОВЫЕ (С КЭШИРОВАНИЕМ МИКРОФОНА ДЛЯ ANDROID/HUAWEI)
+    // 8. РАЦИЯ: ЧАТ + ГОЛОСОВЫЕ
     // =========================================================================
     let chatOpen = false;
     let unreadChat = 0;
     let toastTimer = null;
-    let chatAudioStream = null;
-    let chatRecorder = null;
-    let chatChunks = [];
-    let isRecordingVoice = false;
-    let recStartTime = 0;
-    let recTimerInterval = null;
-    let activeVoiceAudio = null;
-
     function nowTimeStr() {
       const d = new Date();
       return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
@@ -1775,7 +1804,7 @@
       unreadChat = 0;
       updateChatBadge();
       document.getElementById('chatMessages').innerHTML =
-        `<div class="chat-empty">Напиши сопернику или нажми 🎙️, чтобы отправить голосовое прямо в бой.</div>`;
+        `<div class="chat-empty">Напиши сопернику или удерживай PTT до 10 секунд. Отпусти для отправки.</div>`;
     }
 
     function updateChatBadge() {
@@ -1801,7 +1830,7 @@
 
     function closeChatDrawer() {
       chatOpen = false;
-      if (isRecordingVoice) stopVoiceRecording(false);
+      resetRadio();
       document.getElementById('chatBackdrop').classList.remove('open');
     }
 
@@ -1843,24 +1872,138 @@
       list.scrollTop = list.scrollHeight;
     }
 
-    function playVoiceDataUrl(dataUrl, btnEl) {
-      if (activeVoiceAudio) {
-        try { activeVoiceAudio.pause(); } catch (e) {}
-        activeVoiceAudio = null;
+    const mic = document.getElementById('btnChatMic');
+    const noiseLevel = document.getElementById('radioNoise');
+    const statusPTT = document.getElementById('radioStatus');
+    const queue = [];
+    let tx = null, rx = null, channel = null, workletReady;
+    const maxVoiceBytes = 224000;
+    const voiceTypes = /^audio\/(?:wav|webm|ogg|mp4)(?:;codecs=(?:opus|mp4a\.40\.2))?$/i;
+
+    function filterRadio(source, type, frequency) {
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = type;
+      filter.frequency.value = frequency;
+      filter.Q.value = 0.707;
+      source.connect(filter);
+      return filter;
+    }
+
+    function radioVoice(source) {
+      const band = filterRadio(filterRadio(source, 'highpass', 300), 'lowpass', 3350);
+      const comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -22;
+      comp.ratio.value = 3;
+      comp.attack.value = 0.004;
+      comp.release.value = 0.11;
+      const drive = audioCtx.createWaveShaper();
+      drive.curve = Float32Array.from({length: 2049}, (_, i) =>
+        0.76 * Math.tanh(1.85 * (i / 1024 - 1)));
+      band.connect(comp).connect(drive);
+      return drive;
+    }
+
+    function cutChannel() {
+      if (!channel) return;
+      channel.source.onended = null;
+      channel.source.stop();
+      channel.output.disconnect();
+      channel = null;
+    }
+
+    function openChannel() {
+      cutChannel();
+      const ctx = audioCtx;
+      const source = ctx.createBufferSource();
+      source.buffer = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+      const samples = source.buffer.getChannelData(0);
+      for (let i = 0; i < samples.length; i++) samples[i] = Math.random() * 2 - 1;
+      source.loop = true;
+      const envelope = ctx.createGain();
+      const output = ctx.createGain();
+      output.gain.value = sfxOn ? noiseLevel.value / 100 : 0;
+      filterRadio(source, 'bandpass', 2500).connect(envelope).connect(output).connect(ctx.destination);
+      const gain = envelope.gain;
+      const now = ctx.currentTime;
+      gain.setValueAtTime(0.58, now);
+      gain.exponentialRampToValueAtTime(0.025, now + 0.009);
+      gain.linearRampToValueAtTime(0.19, now + 0.018);
+      gain.exponentialRampToValueAtTime(0.023, now + 0.115);
+      source.start();
+      source.stop(now + 10.5);
+      channel = {source, gain, output};
+    }
+
+    function squelch() {
+      if (!channel) return pumpRadio();
+      const {source, gain} = channel;
+      const now = audioCtx.currentTime;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(0.21, now);
+      gain.linearRampToValueAtTime(0.13, now + 0.09);
+      gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+      gain.setValueAtTime(0.48, now + 0.185);
+      gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+      source.onended = () => {
+        if (channel?.source !== source) return;
+        channel.output.disconnect();
+        channel = null;
+        pumpRadio();
+      };
+      source.stop(now + 0.21);
+    }
+
+    noiseLevel.oninput = () => {
+      if (channel && sfxOn) channel.output.gain.setTargetAtTime(noiseLevel.value / 100, audioCtx.currentTime, 0.01);
+    };
+
+    function stopReception(pause = false) {
+      if (!pause) queue.length = 0;
+      else if (rx) queue.unshift({...rx, source: null});
+      if (rx?.source) {
+        rx.source.onended = null;
+        rx.source.stop();
+        rx.source.disconnect();
       }
-      const audio = new Audio(dataUrl);
-      activeVoiceAudio = audio;
-      if (btnEl) btnEl.dataset.orig = btnEl.dataset.orig || btnEl.innerHTML;
-      if (btnEl) btnEl.innerHTML = '🔊 Играет…';
-      audio.onended = () => {
-        if (btnEl && btnEl.dataset.orig) btnEl.innerHTML = btnEl.dataset.orig;
-      };
-      audio.onerror = () => {
-        if (btnEl && btnEl.dataset.orig) btnEl.innerHTML = btnEl.dataset.orig;
-      };
-      audio.play().catch(() => {
-        if (btnEl && btnEl.dataset.orig) btnEl.innerHTML = btnEl.dataset.orig;
-      });
+      if (rx?.button) rx.button.innerHTML = rx.label;
+      rx = null;
+      if (!tx) cutChannel();
+    }
+
+    function playVoiceDataUrl(url, button) {
+      if (!sfxOn || document.hidden || queue.length >= 8) return;
+      ensureAudio();
+      queue.push({url, button, label: button.innerHTML});
+      pumpRadio();
+    }
+
+    async function pumpRadio() {
+      if (tx || rx || channel || !queue.length || audioCtx.state !== 'running') return;
+      const item = rx = queue.shift();
+      try {
+        const bytes = Uint8Array.from(atob(item.url.split(',')[1]), c => c.charCodeAt(0));
+        const buffer = await audioCtx.decodeAudioData(bytes.buffer);
+        if (item !== rx) return;
+        if (!buffer.length || buffer.duration > 10.001) throw Error('duration');
+        const source = item.source = audioCtx.createBufferSource();
+        source.buffer = buffer;
+        radioVoice(source).connect(audioCtx.destination);
+        item.button.textContent = '🔊 Приём…';
+        openChannel();
+        source.onended = () => {
+          if (rx !== item) return;
+          item.button.innerHTML = item.label;
+          rx = null;
+          squelch();
+        };
+        source.start(audioCtx.currentTime + 0.105, 0, Math.min(10, buffer.duration));
+      } catch {
+        if (rx !== item) return;
+        item.button.textContent = 'Ошибка аудио';
+        rx = null;
+        cutChannel();
+        pumpRadio();
+      }
     }
 
     function appendVoiceMessage(who, dataUrl, durSec) {
@@ -1875,7 +2018,7 @@
 
       const btn = document.createElement('button');
       btn.className = 'voice-msg-btn';
-      btn.innerHTML = `<span>▶ Голосовое</span><span class="voice-wave">0:${String(Math.max(1, Math.round(durSec))).padStart(2, '0')}</span>`;
+      btn.innerHTML = `<span>▶ Депеша</span><span class="voice-wave">0:${String(Math.max(1, Math.round(durSec))).padStart(2, '0')}</span>`;
       btn.addEventListener('click', () => playVoiceDataUrl(dataUrl, btn));
 
       const tm = document.createElement('span');
@@ -1887,6 +2030,7 @@
       row.appendChild(tm);
       list.appendChild(row);
       list.scrollTop = list.scrollHeight;
+      return btn;
     }
 
     function sendChatText(rawText) {
@@ -1921,129 +2065,173 @@
       }
     }
 
-    function onIncomingChatVoice(base64Data, mime, durSec) {
-      const dataUrl = `data:${mime};base64,${base64Data}`;
-      appendVoiceMessage('them', dataUrl, durSec);
-      playChatPing();
+    function onIncomingChatVoice(data, mime, dur) {
+      if (!peerConnected || !['battle', 'setup'].includes(phase) ||
+          typeof mime !== 'string' || !voiceTypes.test(mime) ||
+          !Number.isFinite(dur) || dur <= 0 || dur > 10 ||
+          typeof data !== 'string' || !data.length || data.length % 4 ||
+          data.length > 4 * Math.ceil(maxVoiceBytes / 3) ||
+          !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return;
+      let binary;
+      try { binary = atob(data); } catch { return; }
+      if (binary.length > maxVoiceBytes) return;
+      if (mime.toLowerCase() === 'audio/wav') {
+        // Only accept our fixed mono PCM layout before adding a WAV to history.
+        const header = new DataView(Uint8Array.from(binary.slice(0, 44), c => c.charCodeAt(0)).buffer);
+        if (binary.length <= 44 || binary.length % 2 ||
+            binary.slice(0, 4) !== 'RIFF' || binary.slice(8, 16) !== 'WAVEfmt ' ||
+            binary.slice(36, 40) !== 'data' || header.getUint32(4, true) !== binary.length - 8 ||
+            header.getUint32(16, true) !== 16 || header.getUint16(20, true) !== 1 ||
+            header.getUint16(22, true) !== 1 || header.getUint32(24, true) !== 11025 ||
+            header.getUint16(34, true) !== 16 || header.getUint32(40, true) !== binary.length - 44 ||
+            (binary.length - 44) / 22050 !== dur) return;
+      }
+      const url = `data:${mime};base64,${data}`;
+      const button = appendVoiceMessage('them', url, dur);
+      playVoiceDataUrl(url, button);
       haptic('medium');
       if (!chatOpen) {
         unreadChat++;
         updateChatBadge();
-        showChatToast(`🎙️ Голосовое (${Math.max(1, Math.round(durSec))} сек)`, '▶ Слушать', () => {
-          playVoiceDataUrl(dataUrl, null);
-        });
+        showChatToast(`📻 Депеша · ${dur.toFixed(1)} с`, 'Открыть', openChatDrawer);
       }
     }
 
-    async function getChatMicStream() {
-      if (chatAudioStream && chatAudioStream.active) {
-        const tracks = chatAudioStream.getAudioTracks();
-        if (tracks.length > 0 && tracks[0].readyState === 'live') {
-          tracks[0].enabled = true;
-          return chatAudioStream;
-        }
+    // Short mono PCM WAV packets work across WebViews without negotiating codecs.
+    function encodeRadio(samples, count) {
+      const rate = 11025;
+      const step = audioCtx.sampleRate / rate;
+      const length = Math.min(rate * 10, Math.floor(count / step));
+      const bytes = new Uint8Array(44 + length * 2);
+      const view = new DataView(bytes.buffer);
+      const word = (pos, value) => view.setUint16(pos, value, true);
+      const long = (pos, value) => view.setUint32(pos, value, true);
+      bytes.set(new TextEncoder().encode('RIFF    WAVEfmt '));
+      bytes.set(new TextEncoder().encode('data'), 36);
+      long(4, bytes.length - 8);
+      long(16, 16);
+      word(20, 1);
+      word(22, 1);
+      long(24, rate);
+      long(28, rate * 2);
+      word(32, 2);
+      word(34, 16);
+      long(40, length * 2);
+      for (let i = 0; i < length; i++) {
+        const pos = i * step;
+        const j = Math.floor(pos);
+        const sample = samples[j] + (samples[Math.min(count - 1, j + 1)] - samples[j]) * (pos - j);
+        view.setInt16(44 + i * 2, Math.round(sample * 32767), true);
       }
-      chatAudioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      return chatAudioStream;
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      }
+      return {type: 'CHAT_VOICE', mime: 'audio/wav', dur: length / rate, data: btoa(binary)};
     }
 
-    function pickBestAudioMime() {
-      const candidates = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4',
-        'audio/ogg;codecs=opus'
-      ];
-      if (window.MediaRecorder && MediaRecorder.isTypeSupported) {
-        for (const m of candidates) {
-          if (MediaRecorder.isTypeSupported(m)) return m;
-        }
-      }
-      return '';
-    }
-
-    async function startVoiceRecording() {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
-        showTaunt('МИКРОФОН', 'Этот браузер не поддерживает запись голосовых.', '');
+    function stopVoiceRecording(send = false) {
+      const session = tx;
+      if (!session) return;
+      tx = null;
+      clearTimeout(session.limit);
+      clearInterval(session.timer);
+      session.stream?.getTracks().forEach(track => track.stop());
+      session.input?.disconnect();
+      session.processor?.disconnect();
+      if (session.processor?.port) session.processor.port.close();
+      else if (session.processor) session.processor.onaudioprocess = null;
+      if (mic.hasPointerCapture(session.id)) mic.releasePointerCapture(session.id);
+      mic.classList.remove('recording');
+      mic.setAttribute('aria-pressed', 'false');
+      statusPTT.textContent = 'Удерживай PTT · ← отмена';
+      if (!send || !session.count) {
+        cutChannel();
+        pumpRadio();
         return;
       }
-      try {
-        const stream = await getChatMicStream();
-        stream.getAudioTracks().forEach(t => { t.enabled = true; });
-        const mime = pickBestAudioMime();
-        const opts = mime ? { mimeType: mime, audioBitsPerSecond: 24000 } : { audioBitsPerSecond: 24000 };
-
-        chatChunks = [];
-        chatRecorder = new MediaRecorder(stream, opts);
-        chatRecorder.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) chatChunks.push(e.data);
-        };
-
-        chatRecorder.start();
-        isRecordingVoice = true;
-        recStartTime = Date.now();
-        haptic('medium');
-
-        const micBtn = document.getElementById('btnChatMic');
-        const input = document.getElementById('chatInput');
-        micBtn.classList.add('recording');
-        micBtn.textContent = '⏹';
-        input.disabled = true;
-        input.placeholder = '🔴 Запись 0:00 (нажми ⏹ чтобы отправить)';
-
-        recTimerInterval = setInterval(() => {
-          const sec = Math.floor((Date.now() - recStartTime) / 1000);
-          input.placeholder = `🔴 Запись 0:${String(sec).padStart(2, '0')} (макс 12с)`;
-          if (sec >= 12) stopVoiceRecording(true);
-        }, 250);
-      } catch (err) {
-        haptic('error');
-        showTaunt('МИКРОФОН', 'Разреши доступ к микрофону в Telegram для отправки голосовых.', 'hit');
+      squelch();
+      const packet = encodeRadio(session.samples, session.count);
+      if (gameMode === 'online') {
+        if (!mqttClient?.connected || !peerConnected) return;
+        sendNet(packet);
       }
+      appendVoiceMessage('me', 'data:audio/wav;base64,' + packet.data, packet.dur);
+      haptic('success');
     }
 
-    function stopVoiceRecording(shouldSend = true) {
-      if (!isRecordingVoice) return;
-      isRecordingVoice = false;
-      if (recTimerInterval) { clearInterval(recTimerInterval); recTimerInterval = null; }
+    function resetRadio() {
+      stopReception();
+      stopVoiceRecording();
+      hideChatToast();
+    }
 
-      const durSec = Math.max(1, (Date.now() - recStartTime) / 1000);
-      const micBtn = document.getElementById('btnChatMic');
-      const input = document.getElementById('chatInput');
-      micBtn.classList.remove('recording');
-      micBtn.textContent = '🎙️';
-      input.disabled = false;
-      input.placeholder = 'Сообщение сопернику…';
-
-      if (chatRecorder && chatRecorder.state !== 'inactive') {
-        const recorderRef = chatRecorder;
-        recorderRef.onstop = () => {
-          if (chatAudioStream) {
-            try { chatAudioStream.getAudioTracks().forEach(t => { t.enabled = false; }); } catch (e) {}
-          }
-          if (!shouldSend || chatChunks.length === 0) return;
-          const mime = recorderRef.mimeType || 'audio/webm';
-          const blob = new Blob(chatChunks, { type: mime });
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            const dataUrl = reader.result;
-            if (typeof dataUrl !== 'string') return;
-            const base64 = dataUrl.split(',')[1];
-            appendVoiceMessage('me', dataUrl, durSec);
-            haptic('success');
-            if (gameMode === 'online') {
-              sendNet({ type: 'CHAT_VOICE', mime, data: base64, dur: durSec });
-            } else {
-              setTimeout(() => {
-                appendTextMessage('them', '🎙️ Запись прошла чисто! В дуэли вдвоём друг сразу услышит это голосовое.');
-              }, 500);
-            }
-          };
-          reader.readAsDataURL(blob);
-        };
-        try { recorderRef.stop(); } catch (e) {}
+    async function startVoiceRecording(event) {
+      event.preventDefault();
+      if (tx || !chatOpen || event.button !== 0 || !event.isPrimary || phase === 'over') return;
+      if (gameMode === 'online' && !mqttClient?.connected) {
+        statusPTT.textContent = 'Нет связи';
+        return;
       }
-      chatRecorder = null;
+      mic.setPointerCapture(event.pointerId);
+      stopReception(true);
+      const session = tx = {id: event.pointerId, x: event.clientX, count: 0};
+      statusPTT.textContent = 'Подключение…';
+      try {
+        ensureAudio();
+        if (!workletReady && audioCtx.audioWorklet) {
+          workletReady = audioCtx.audioWorklet.addModule('./radio-capture.js').then(() => true, () => false);
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({audio: {
+          channelCount: 1, echoCancellation: true, noiseSuppression: true
+        }});
+        if (tx !== session) return stream.getTracks().forEach(track => track.stop());
+        session.stream = stream;
+        stream.getAudioTracks()[0].onended = () => {
+          if (tx === session) stopVoiceRecording();
+        };
+        const useWorklet = await workletReady;
+        if (tx !== session) return;
+        if (audioCtx.state !== 'running') throw Error('audio suspended');
+        session.samples = new Float32Array(audioCtx.sampleRate * 10);
+        function capture(block) {
+          if (session !== tx) return;
+          const chunk = block.subarray(0, session.samples.length - session.count);
+          session.samples.set(chunk, session.count);
+          session.count += chunk.length;
+          if (session.count === session.samples.length) stopVoiceRecording(true);
+        }
+        if (useWorklet) {
+          session.processor = new AudioWorkletNode(audioCtx, 'radio-capture', {
+            channelCount: 1, channelCountMode: 'explicit'
+          });
+          session.processor.port.onmessage = e => capture(e.data);
+        } else {
+          session.processor = audioCtx.createScriptProcessor(1024, 1, 1);
+          session.processor.onaudioprocess = e => capture(e.inputBuffer.getChannelData(0));
+        }
+        session.input = audioCtx.createMediaStreamSource(stream);
+        radioVoice(session.input).connect(session.processor).connect(audioCtx.destination);
+        openChannel();
+        const start = performance.now();
+        session.limit = setTimeout(() => {
+          if (tx === session) stopVoiceRecording(true);
+        }, 10000);
+        const tick = () => {
+          const elapsed = Math.min(10, (performance.now() - start) / 1000);
+          statusPTT.textContent = `🔴 ${elapsed.toFixed(1)} / 10 с · ← отмена`;
+        };
+        tick();
+        session.timer = setInterval(tick, 100);
+        mic.classList.add('recording');
+        mic.setAttribute('aria-pressed', 'true');
+        haptic('medium');
+      } catch {
+        if (session !== tx) return;
+        stopVoiceRecording();
+        statusPTT.textContent = 'Микрофон недоступен';
+        haptic('error');
+      }
     }
 
     // =========================================================================
@@ -2575,6 +2763,7 @@
     }
 
     function showEndModal(win) {
+      closeChatDrawer();
       phase = 'over';
       document.getElementById('endTitle').textContent = win ? 'Чистая победа!' : 'Ты пошёл ко дну';
       document.getElementById('endDesc').textContent = win
@@ -2598,6 +2787,7 @@
     // 11. ФАЗЫ И ОБРАБОТЧИКИ КНОПОК
     // =========================================================================
     function initSetupPhase() {
+      closeChatDrawer();
       phase = 'setup';
       isPlayerTurn = true;
       shotLock = false;
@@ -2758,10 +2948,22 @@
       });
     });
 
-    document.getElementById('btnChatMic').addEventListener('click', () => {
-      ensureAudio();
-      if (isRecordingVoice) stopVoiceRecording(true);
-      else startVoiceRecording();
+    mic.addEventListener('pointerdown', startVoiceRecording);
+    mic.addEventListener('contextmenu', e => e.preventDefault());
+    mic.addEventListener('pointermove', e => {
+      if (tx?.id === e.pointerId && tx.x - e.clientX >= 55) stopVoiceRecording();
+    });
+    mic.addEventListener('pointerup', e => {
+      if (tx?.id === e.pointerId) stopVoiceRecording(tx.x - e.clientX < 55);
+    });
+    for (const type of ['pointercancel', 'lostpointercapture']) {
+      mic.addEventListener(type, e => {
+        if (tx?.id === e.pointerId) stopVoiceRecording();
+      });
+    }
+    for (const type of ['pagehide', 'offline', 'blur']) window.addEventListener(type, resetRadio);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) resetRadio();
     });
 
     // Кнопки расстановки и боя
@@ -2812,6 +3014,11 @@
     document.getElementById('btnSea').addEventListener('click', toggleSea);
     document.getElementById('btnSfx').addEventListener('click', (e) => {
       sfxOn = !sfxOn;
+      if (!sfxOn) stopReception();
+      if (channel) {
+        channel.output.gain.cancelScheduledValues(0);
+        channel.output.gain.value = sfxOn ? noiseLevel.value / 100 : 0;
+      }
       e.target.classList.toggle('active', sfxOn);
       e.target.textContent = sfxOn ? '🔊' : '🔇';
     });
